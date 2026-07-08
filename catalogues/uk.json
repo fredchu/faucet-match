@@ -1,0 +1,10 @@
+{
+  "catalogue_id": "uk",
+  "code_regex": "^T[0-9]{3,4}[A-Z]{0,4}$",
+  "code_must_have_digit": true,
+  "min_code_len": 5,
+  "blocklist": [],
+  "price_patterns": [],
+  "search_radius_pt": 150,
+  "prefer_direction": "below"
+}
