@@ -19,7 +19,7 @@ def load_jsonl(path):
 
 def money(row):
     if row.get("price_ex_vat") is None:
-        return "-"
+        return "—"
     cur = row.get("currency") or ""
     return f"{cur} {row['price_ex_vat']:.2f}"
 
@@ -29,7 +29,7 @@ def data_uri(path):
         return "data:image/png;base64," + base64.b64encode(f.read()).decode("ascii")
 
 
-def search(query, db="db", index_path="db/index.npz", top=10, catalogue=None, exclude_self=False, device="cpu"):
+def search(query, db="db", index_path="db/index.npz", top=10, catalogue=None, exclude_self=False, exclude_ids=None, device="cpu"):
     rows = load_jsonl(os.path.join(db, "products.jsonl"))
     by_image = {}
     for row in rows:
@@ -49,6 +49,9 @@ def search(query, db="db", index_path="db/index.npz", top=10, catalogue=None, ex
 
     wanted = set(catalogue.split(",")) if catalogue else None
     q_abs = os.path.abspath(query)
+    excluded = set(exclude_ids or [])
+    if exclude_self:
+        excluded.update(str(ids[i]) for i, path in enumerate(paths) if q_abs == os.path.abspath(str(path)))
     order = np.argsort(-scores)
     hits = []
     for i in order:
@@ -56,7 +59,7 @@ def search(query, db="db", index_path="db/index.npz", top=10, catalogue=None, ex
         recs = by_image.get(image_id, [])
         if wanted and (not recs or recs[0]["catalogue_id"] not in wanted):
             continue
-        if exclude_self and (q_abs == os.path.abspath(str(paths[i])) or query == image_id):
+        if image_id in excluded:
             continue
         hits.append({
             "rank": len(hits) + 1,
@@ -120,10 +123,11 @@ def main():
     ap.add_argument("--top", type=int, default=10)
     ap.add_argument("--catalogue")
     ap.add_argument("--exclude-self", action="store_true")
+    ap.add_argument("--exclude-id", action="append", default=[])
     ap.add_argument("--html")
     ap.add_argument("--device", default="cpu")
     args = ap.parse_args()
-    hits = search(args.query, args.db, args.index, args.top, args.catalogue, args.exclude_self, args.device)
+    hits = search(args.query, args.db, args.index, args.top, args.catalogue, args.exclude_self, args.exclude_id, args.device)
     print_table(hits)
     if args.html:
         write_html(args.html, args.query, hits)

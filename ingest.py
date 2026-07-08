@@ -1,6 +1,5 @@
 import argparse
 import csv
-import hashlib
 import json
 import math
 import os
@@ -100,10 +99,10 @@ def build_lines(page):
     return sorted(lines, key=lambda x: (x["block"], x["line"], x["bbox"].y0, x["bbox"].x0))
 
 
-def first_code(text, cfg):
-    if not text:
+def code_word(text, cfg):
+    code = norm_text(text)
+    if not code:
         return None
-    code = norm_text(text).split(" ", 1)[0].strip()
     if len(code) < cfg.get("min_code_len", 1):
         return None
     if cfg.get("code_must_have_digit") and not any(c.isdigit() for c in code):
@@ -113,16 +112,65 @@ def first_code(text, cfg):
     return code if re.match(cfg["code_regex"], code) else None
 
 
-def price_from_text(text, cfg):
+def price_match(text, cfg):
     for pat in cfg.get("price_patterns", []):
         m = re.search(pat, text)
         if m:
-            return {
-                "price_ex_vat": float(m.group("ex_vat").replace(",", "")),
-                "price_inc_vat": float(m.group("inc_vat").replace(",", "")) if m.groupdict().get("inc_vat") else None,
-                "currency": "GBP",
-            }
+            return m
     return None
+
+
+def price_from_match(m):
+    if not m:
+        return None
+    return {
+        "price_ex_vat": float(m.group("ex_vat").replace(",", "")),
+        "price_inc_vat": float(m.group("inc_vat").replace(",", "")) if m.groupdict().get("inc_vat") else None,
+        "currency": "GBP",
+    }
+
+
+def price_from_text(text, cfg):
+    m = price_match(text, cfg)
+    if m:
+        return price_from_match(m)
+    return None
+
+
+def line_word_spans(line):
+    spans = []
+    pos = 0
+    for word in line["words"]:
+        for text in norm_text(word[4]).split():
+            if spans:
+                pos += 1
+            start = pos
+            pos += len(text)
+            spans.append((word, text, start, pos))
+    return spans
+
+
+def rect_signature(r):
+    return tuple(round(v / 5) * 5 for v in (r.width, r.height, r.x0, r.y0))
+
+
+def unique_record_ids(rows):
+    seen = defaultdict(int)
+    taken = set()
+    for row in rows:
+        rid = row["record_id"]
+        if rid not in taken:
+            taken.add(rid)
+            seen[rid] = max(seen[rid], 1)
+            continue
+        n = seen[rid] + 1
+        new_id = f"{rid}#{n}"
+        while new_id in taken:
+            n += 1
+            new_id = f"{rid}#{n}"
+        seen[rid] = n
+        row["record_id"] = new_id
+        taken.add(new_id)
 
 
 def page_code_rows(lines, cfg):
@@ -134,33 +182,47 @@ def page_code_rows(lines, cfg):
     for block_lines in by_block.values():
         block_lines.sort(key=lambda x: x["line"])
         for i, line in enumerate(block_lines):
-            code = first_code(line["text"], cfg)
-            if not code:
-                continue
-            finish = norm_text(line["text"][len(code):]).strip() or None
-            price_line = None
-            for nxt in block_lines[i + 1:i + 4]:
-                if nxt["bbox"].y0 - line["bbox"].y0 > 24:
-                    break
-                if price_from_text(nxt["text"], cfg):
-                    price_line = nxt
-                    break
-            price = price_from_text(price_line["text"], cfg) if price_line else None
-            if cfg.get("code_requires_price") and not price:
-                continue
-            bbox = union_rects([line["bbox"], price_line["bbox"]]) if price_line else line["bbox"]
-            raw = norm_text(line["text"] + (" " + price_line["text"] if price_line else ""))
-            rows.append({
-                "code": code,
-                "finish": finish,
-                "code_bbox": line["bbox"],
-                "price_bbox": bbox if price else None,
-                "price_text_raw": raw if price else None,
-                "price": price,
-                "block": line["block"],
-                "line": line["line"],
-                "bbox": bbox,
-            })
+            same_line_price = price_match(line["text"], cfg)
+            for word, token, start, end in line_word_spans(line):
+                code = code_word(token, cfg)
+                if not code:
+                    continue
+                code_bbox = fitz.Rect(word[:4])
+                finish = None
+                price_line = None
+                price_bbox = None
+                raw = None
+                price = None
+                if same_line_price and end <= same_line_price.start():
+                    price = price_from_match(same_line_price)
+                    price_line = line
+                    price_bbox = line["bbox"]
+                    raw = line["text"]
+                    finish = norm_text(line["text"][end:same_line_price.start()]).strip() or None
+                else:
+                    for nxt in block_lines[i + 1:i + 4]:
+                        if nxt["bbox"].y0 - line["bbox"].y0 > 24:
+                            break
+                        price = price_from_text(nxt["text"], cfg)
+                        if price:
+                            price_line = nxt
+                            price_bbox = union_rects([code_bbox, nxt["bbox"]])
+                            raw = norm_text(line["text"] + " " + nxt["text"])
+                            break
+                if cfg.get("code_requires_price") and not price:
+                    continue
+                bbox = union_rects([code_bbox, price_line["bbox"]]) if price_line else code_bbox
+                rows.append({
+                    "code": code,
+                    "finish": finish,
+                    "code_bbox": code_bbox,
+                    "price_bbox": price_bbox if price else None,
+                    "price_text_raw": raw if price else None,
+                    "price": price,
+                    "block": line["block"],
+                    "line": line["line"],
+                    "bbox": bbox,
+                })
     return rows
 
 
@@ -196,6 +258,7 @@ def distance_score(img, cand, prefer):
 def collect_image_rects(doc, pages):
     per_page = defaultdict(list)
     xref_pages = defaultdict(set)
+    sig_pages = defaultdict(set)
     for pno in pages:
         page = doc[pno - 1]
         seen = set()
@@ -211,7 +274,12 @@ def collect_image_rects(doc, pages):
                 seen.add(key)
                 per_page[pno].append((xref, r))
                 xref_pages[xref].add(pno)
-    return per_page, {xref for xref, ps in xref_pages.items() if len(ps) >= 4}
+                sig_pages[rect_signature(r)].add(pno)
+    return (
+        per_page,
+        {xref for xref, ps in xref_pages.items() if len(ps) >= 4},
+        {sig for sig, ps in sig_pages.items() if len(ps) >= 4},
+    )
 
 
 def image_is_plain(path):
@@ -272,7 +340,7 @@ def ingest(pdf_path, cfg_path, out_dir, pages_spec=None, price_table_path=None):
     price_table = load_price_table(price_table_path)
     doc = fitz.open(pdf_path)
     pages = list(parse_pages(pages_spec, len(doc)))
-    rects_by_page, repeated_xrefs = collect_image_rects(doc, pages)
+    rects_by_page, repeated_xrefs, repeated_sigs = collect_image_rects(doc, pages)
     images_dir = os.path.join(out_dir, "images", cfg["catalogue_id"])
     os.makedirs(images_dir, exist_ok=True)
 
@@ -281,7 +349,10 @@ def ingest(pdf_path, cfg_path, out_dir, pages_spec=None, price_table_path=None):
         page = doc[pno - 1]
         lines = build_lines(page)
         code_rows = page_code_rows(lines, cfg)
-        img_rects = merge_rects([r for xref, r in rects_by_page[pno] if xref not in repeated_xrefs])
+        img_rects = merge_rects([
+            r for xref, r in rects_by_page[pno]
+            if xref not in repeated_xrefs and rect_signature(r) not in repeated_sigs
+        ])
         seq = 0
         for rect in img_rects:
             seq += 1
@@ -318,30 +389,24 @@ def ingest(pdf_path, cfg_path, out_dir, pages_spec=None, price_table_path=None):
             if primary.get("price"):
                 group = [
                     c for c in code_rows
-                    if c["block"] == primary["block"]
-                    and same_logical(page, rect, c["bbox"])
+                    if same_logical(page, rect, c["bbox"])
                     and abs(c["bbox"].y0 - primary["bbox"].y0) <= 36
                     and c.get("price")
                 ]
-            ambiguous = len(scored) > 1 and not primary.get("price") and scored[1][0] <= scored[0][0] * 1.15
+            group_ids = {id(c) for c in group}
+            ambiguous = len(scored) > 1 and scored[1][0] <= scored[0][0] * 1.15 and id(scored[1][1]) not in group_ids
             for c in group:
                 row = make_record(base, c, price_table)
                 row["confidence"] = "ambiguous" if ambiguous else "ok"
                 products.append(row)
 
-    seen = {}
-    for row in products:
-        rid = row["record_id"]
-        if rid in seen:
-            h = hashlib.sha1(json.dumps(row["bbox"]).encode()).hexdigest()[:6]
-            row["record_id"] = f"{rid}#{h}"
-        seen[row["record_id"]] = True
     os.makedirs(out_dir, exist_ok=True)
     products_path = os.path.join(out_dir, "products.jsonl")
     unmatched_path = os.path.join(out_dir, "unmatched.jsonl")
     page_set = set(pages)
     products = [r for r in read_jsonl(products_path) if keep_existing(r, cfg, pdf_path, page_set)] + products
     unmatched = [r for r in read_jsonl(unmatched_path) if keep_existing(r, cfg, pdf_path, page_set)] + unmatched
+    unique_record_ids(products)
     write_jsonl(products_path, products)
     write_jsonl(unmatched_path, unmatched)
     print(f"OK {cfg['catalogue_id']} products={len(products)} unmatched={len(unmatched)} out={out_dir}")

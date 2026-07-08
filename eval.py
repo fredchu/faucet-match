@@ -9,6 +9,8 @@ from collections import defaultdict
 import fitz
 import numpy as np
 
+PRICE_RE = re.compile(r"Ex\.VAT\s*£(?P<ex_vat>[0-9,]+(?:\.[0-9]{2})?)")
+
 
 def load_jsonl(path):
     if not os.path.exists(path):
@@ -32,17 +34,15 @@ def ingest_health(rows, unmatched):
     checks = []
     methven = by_cat.get("methven", [])
     uk = by_cat.get("uk", [])
-    if methven:
-        same = sum(r["price_source"] == "same_page" for r in methven) / len(methven)
-        checks.append(("1 Methven records", len(methven) >= 300, f"{len(methven)} records, same_page={same:.1%}"))
-        checks.append(("1 Methven prices", same >= 0.8, f"same_page={same:.1%}"))
-    if uk:
-        none = sum(r["price_source"] == "none" for r in uk) / len(uk)
-        checks.append(("1 UK records", len(uk) >= 150, f"{len(uk)} records, none={none:.1%}"))
-        checks.append(("1 UK prices", none == 1.0, f"none={none:.1%}"))
+    same = sum(r["price_source"] == "same_page" for r in methven) / len(methven) if methven else 0.0
+    none = sum(r["price_source"] == "none" for r in uk) / len(uk) if uk else 0.0
+    checks.append(("1 Methven records", "PASS" if len(methven) >= 300 else "FAIL", f"{len(methven)} records, same_page={same:.1%}"))
+    checks.append(("1 Methven prices", "PASS" if same >= 0.8 else "FAIL", f"same_page={same:.1%}"))
+    checks.append(("1 UK records", "PASS" if len(uk) >= 150 else "FAIL", f"{len(uk)} records, none={none:.1%}"))
+    checks.append(("1 UK prices", "PASS" if none == 1.0 and uk else "FAIL", f"none={none:.1%}"))
     total_images = len({r["image_id"] for r in rows}) + len(unmatched)
     ratio = len(unmatched) / total_images if total_images else 1
-    checks.append(("1 unmatched", ratio < 0.30, f"{ratio:.1%}"))
+    checks.append(("1 unmatched", "PASS" if ratio < 0.30 else "FAIL", f"{ratio:.1%}"))
     return checks
 
 
@@ -58,7 +58,8 @@ def self_retrieval(idx):
         best = int(np.argmax(scores))
         if best != i or scores[best] < 0.99:
             failures.append(f"{ids[i]} -> {ids[best]} {scores[best]:.3f}")
-    return [("2 self retrieval", not failures and len(sample) > 0, f"{len(sample) - len(failures)}/{len(sample)} pass")]
+    ok = not failures and len(sample) > 0
+    return [("2 self retrieval", "PASS" if ok else "FAIL", f"{len(sample) - len(failures)}/{len(sample)} pass")]
 
 
 def same_family(rows, idx):
@@ -70,7 +71,7 @@ def same_family(rows, idx):
         p = prefix(r["code"])
         if len(p) >= 4 and r["image_id"] in pos:
             fam[p].add(r["image_id"])
-    groups = [sorted(v) for v in fam.values() if len(v) >= 2][:5]
+    groups = [sorted(fam[name]) for name in sorted(fam) if len(fam[name]) >= 2][:5]
     passed = 0
     for g in groups:
         q = pos[g[0]]
@@ -78,42 +79,83 @@ def same_family(rows, idx):
         order = [ids[i] for i in np.argsort(-scores) if i != q][:5]
         if any(x in set(g[1:]) for x in order):
             passed += 1
-    ok = passed >= 3 if len(groups) >= 5 else True
-    return [("3 same family", ok, f"{passed}/{len(groups)} pass" + ("" if ok else " WARN"))]
+    status = "PASS" if len(groups) >= 5 and passed >= 3 else "WARN"
+    detail = f"{passed}/{len(groups)} pass"
+    if len(groups) < 5:
+        detail += f", only {len(groups)} qualifying groups"
+    return [("3 same family", status, detail)]
 
 
 def price_contract(rows):
     checks = []
-    methven = [r for r in rows if r["catalogue_id"] == "methven" and r["price_source"] == "same_page"][:10]
+    methven_all = [r for r in rows if r["catalogue_id"] == "methven" and r["price_source"] == "same_page"]
+    methven = methven_all[:10]
     failures = []
     docs = {}
     for r in methven:
         doc = docs.setdefault(r["source_pdf"], fitz.open(r["source_pdf"]))
-        page_text = norm(doc[r["page"] - 1].get_text("text"))
+        page = doc[r["page"] - 1]
+        page_text = norm(page.get_text("text"))
         if norm(r["price_text_raw"]) not in page_text:
-            failures.append(r["record_id"])
-    if methven:
-        checks.append(("5 Methven price text", not failures, f"{len(methven) - len(failures)}/{len(methven)} pass"))
-    uk_bad = [r["record_id"] for r in rows if r["catalogue_id"] == "uk" and (r["price_ex_vat"] is not None or r["price_source"] != "none")]
-    checks.append(("5 UK null price", not uk_bad, f"{len(uk_bad)} bad"))
+            failures.append(f"text:{r['record_id']}")
+        clip = fitz.Rect(r["price_bbox"]) + (-2, -2, 2, 2) if r.get("price_bbox") else page.rect
+        region_text = norm(page.get_text("text", clip=clip))
+        m = PRICE_RE.search(region_text)
+        if not m:
+            failures.append(f"parse:{r['record_id']}")
+        elif abs(float(m.group("ex_vat").replace(",", "")) - r["price_ex_vat"]) > 0.01:
+            failures.append(f"value:{r['record_id']}")
+    if len(methven_all) < 10:
+        checks.append(("5 Methven price text", "FAIL", f"{len(methven_all)} same_page records, need 10"))
+    else:
+        checks.append(("5 Methven price text", "PASS" if not failures else "FAIL", f"{len(methven) - len(failures)}/{len(methven)} pass"))
+    uk_bad = [
+        r["record_id"] for r in rows
+        if r["catalogue_id"] == "uk"
+        and (
+            r["price_ex_vat"] is not None
+            or r["price_inc_vat"] is not None
+            or r["currency"] is not None
+            or r["price_source"] != "none"
+        )
+    ]
+    checks.append(("5 UK null price", "PASS" if not uk_bad else "FAIL", f"{len(uk_bad)} bad"))
     return checks
 
 
-def timing(idx):
+def timing(idx, query_image=None, device="cpu"):
     n = len(idx["image_ids"])
     seconds = float(idx["build_seconds"][0]) if "build_seconds" in idx else 0.0
-    start = time.time()
-    if n:
-        _ = idx["vectors"] @ idx["vectors"][0]
-    qsec = time.time() - start
     ips = n / seconds if seconds else 0.0
-    return [("6 timing", True, f"index={ips:.2f} img/s query-matrix={qsec:.3f}s")]
+    status = "PASS" if ips >= 0.5 else "WARN"
+    detail = f"index={ips:.2f} img/s target=0.50"
+    if query_image:
+        from PIL import Image
+
+        from embedder import DinoV2Embedder
+        from index import foreground_ar
+
+        embedder = DinoV2Embedder(device=device)
+        q_img = Image.open(query_image)
+        start = time.time()
+        q_vec = embedder.embed(q_img)
+        q_ar = foreground_ar(query_image)
+        cosine = idx["vectors"] @ q_vec
+        scores = 0.85 * cosine + 0.15 * np.exp(-np.abs(idx["aspect_ratios"].astype(np.float32) - q_ar))
+        _ = np.argsort(-scores)
+        qsec = time.time() - start
+        detail += f", query={qsec:.3f}s target=3.000"
+        if qsec > 3:
+            status = "WARN"
+    return [("6 timing", status, detail)]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="db")
     ap.add_argument("--index", default="db/index.npz")
+    ap.add_argument("--query-image")
+    ap.add_argument("--device", default="cpu")
     args = ap.parse_args()
     rows = load_jsonl(os.path.join(args.db, "products.jsonl"))
     unmatched = load_jsonl(os.path.join(args.db, "unmatched.jsonl"))
@@ -123,12 +165,12 @@ def main():
     checks += self_retrieval(idx)
     checks += same_family(rows, idx)
     checks += price_contract(rows)
-    checks += timing(idx)
+    checks += timing(idx, args.query_image, args.device)
     print("check                  status  detail")
     hard_fail = False
-    for name, ok, detail in checks:
-        print(f"{name:<22} {'PASS' if ok else 'FAIL':<6} {detail}")
-        if name[0] in "125" and not ok:
+    for name, status, detail in checks:
+        print(f"{name:<22} {status:<6} {detail}")
+        if name[0] in "125" and status == "FAIL":
             hard_fail = True
     raise SystemExit(1 if hard_fail else 0)
 
