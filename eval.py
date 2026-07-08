@@ -100,7 +100,9 @@ def price_contract(rows):
             failures.append(f"text:{r['record_id']}")
         clip = fitz.Rect(r["price_bbox"]) + (-2, -2, 2, 2) if r.get("price_bbox") else page.rect
         region_text = norm(page.get_text("text", clip=clip))
-        m = PRICE_RE.search(region_text)
+        # ±2pt clip 會夾到鄰行（行距 ~8pt），數值比對必須錨定在本筆 code 之後
+        anchor = region_text.find(r["code"])
+        m = PRICE_RE.search(region_text, anchor + len(r["code"]) if anchor >= 0 else 0)
         if not m:
             failures.append(f"parse:{r['record_id']}")
         elif abs(float(m.group("ex_vat").replace(",", "")) - r["price_ex_vat"]) > 0.01:
