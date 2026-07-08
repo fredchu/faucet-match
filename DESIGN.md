@@ -16,14 +16,15 @@
 | 檔案 | 頁數 | 結構 |
 |------|------|------|
 | catalogue-UK.pdf | 43 | 圖＋型號同頁（T8012BNW 式代碼），**整本無價格**（價格表另檔，尚未取得）|
-| Methven_One_Book v13 | 115 | 圖＋型號＋價格同區塊（MTBCP 式代碼，Ex.VAT/Inc.VAT），p110+ 有 Code→價格索引 |
+| `Methven_One_Book-v13-DP-LR-120 2026.pdf` | 115 | 圖＋型號＋價格同區塊（MTBCP 式代碼，Ex.VAT/Inc.VAT），p110+ 有 Code→價格索引 |
 
-已驗證（PyMuPDF probe）：
+已驗證（PyMuPDF probe ＋ R2 review 實測）：
 - 兩本內嵌圖片可帶座標抽出（UK 375 張、Methven 1012 張）
 - 文字 word-level 座標可用，型號/價格與產品圖 y 帶重疊 → 空間鄰近關聯可行
 - 型號 regex 每目錄不同 → per-catalogue config
-- catalogue-UK 頁面 1207.56×824.882pt 橫式，單一 PDF 頁 = 左右兩個邏輯頁（spread，
-  頁面上印「5 | 6」兩個頁碼）；Methven 481.89×674.646pt 直式單頁
+- **兩本都有 spread 頁**：UK 全書 1207.56×824.882pt 橫式（頁面印「5 | 6」雙頁碼）；
+  Methven 第 1、115 頁 481.89×674.646pt 單頁，**第 2-114 頁 963.78×674.646pt spread**
+  → spread 偵測必須 catalogue-agnostic（逐頁以長寬比判定，非整本設定）
 
 ## 價格資料合約（v2 修訂：解決 UK 無價 BLOCKER）
 
@@ -40,9 +41,11 @@
 
 ### 1. ingest：PDF → 產品資料庫
 
-**圖片取得策略（v2 修訂）**：不直接存 raw image stream（XObject 可能是 mask／
-CMYK／被裁切／多切片疊合），改為：
-1. `page.get_image_rects()` 收集所有 raster 圖 bbox
+**圖片取得策略（v2 修訂；v3 修 API 用法）**：不直接存 raw image stream
+（XObject 可能是 mask／CMYK／被裁切／多切片疊合），改為：
+1. `page.get_images(full=True)` 列出 xref，逐一 `page.get_image_rects(xref)`
+   收集 bbox（PyMuPDF 1.28 實測 `get_image_rects` 必帶 name/xref 參數）；
+   同一 xref 多次placement 各算一個 bbox，收集後對近似重複 rect 去重
 2. **IoU/相鄰合併**：重疊或間距 <8pt 的 bbox 合併為一個視覺元素（IoU 閾值 0.15）
 3. 對合併後 bbox 做 **page-region 渲染**（`page.get_pixmap(clip=bbox, dpi=200)`）
    → 所見即所得的 RGB PNG，天然解掉 CMYK/SMask/切片問題
@@ -53,23 +56,29 @@ CMYK／被裁切／多切片疊合），改為：
 - 重複性：同一 xref 或近似 bbox 尺寸+位置在 ≥4 頁出現 → 視為 logo/頁眉裝飾，略過
 - 純色/近純色（渲染後像素標準差極低）→ 略過（色塊/底圖）
 
-**Spread 處理（UK）**：頁寬 > 頁高 × 1.3 時視為 spread，以 x 中線切成左右兩個
-邏輯頁；型號關聯的搜尋範圍限制在同一邏輯頁內（避免跨頁誤配）。
+**Spread 處理（catalogue-agnostic，v3 修訂）**：**逐頁**判定——頁寬 > 頁高 × 1.3
+視為 spread，以 x 中線切成左右兩個邏輯頁；型號關聯的搜尋範圍限制在同一邏輯頁內
+（避免跨頁誤配）。UK 全書與 Methven 2-114 頁都命中；不做整本開關。
 
 **圖↔型號關聯規則**：
 - per-catalogue config（`catalogues/<id>.json`）：`code_regex`、`code_must_have_digit`、
   `price_patterns`、`search_radius_pt`、`prefer_direction`（below/right/any）
 - 對每張產品圖，在同邏輯頁、距離 bbox 邊界 `search_radius_pt`（預設 120pt）內找
   所有 regex 命中的型號候選，取加權距離最近者（prefer_direction 方向加權 ×0.6）
+  為 **primary code**
+- **多 finish 產品卡（v3 修訂）**：primary code 確定後，掃描其鄰近（同區塊、
+  y 距離 ≤3 行高）的其他型號候選行——若該行同時帶價格 pattern（即為 finish 價格行，
+  如 MTBCP/MTBBK/MTBBB 三行），則**每行 (code, price, finish) 各自成一筆記錄，
+  共用同一 image_id/image_path**。一圖多碼是合法常態，不算 ambiguous
 - **信心與拒絕**：無候選 → 記入 `db/unmatched.jsonl`（不進 products）；
-  兩個以上候選加權距離差 <15% → `confidence:"ambiguous"`，仍收錄但標記；
-  其餘 `confidence:"ok"`
-- 同一型號允許多張圖（不同 finish/角度）；價格頁/索引頁（regex 命中密度極高、
+  兩個以上**不成價格行組**的候選加權距離差 <15% → `confidence:"ambiguous"`，
+  仍收錄但標記；其餘 `confidence:"ok"`
+- 同一型號允許多張圖（不同角度/場景）；價格頁/索引頁（regex 命中密度極高、
   無合格圖）自然不產生圖記錄，另由價格抽取路徑處理
 
-**價格抽取（Methven `same_page` 路徑）**：在關聯到的型號 word 同行/鄰行抓
-`Ex.VAT £x Inc.VAT £y` pattern；一個產品卡多 finish 多行時，每行（code,price）
-獨立成記錄。
+**價格抽取（Methven `same_page` 路徑）**：在關聯到的型號 word 同行抓
+`Ex.VAT £x Inc.VAT £y` pattern，finish 名稱取 code 與 Ex.VAT 之間的文字
+（如 "Chrome"、"Matte Black"）。
 
 **產出**：
 - `db/products.jsonl`：每行一筆 image record，schema 見下
@@ -81,11 +90,16 @@ CMYK／被裁切／多切片疊合），改為：
 {"image_id":"methven/p040_1","catalogue_id":"methven","source_pdf":"...",
  "page":40,"logical_page":"single|left|right","bbox":[x0,y0,x1,y1],
  "crop_method":"region_render","image_path":"db/images/methven/p040_1.png",
- "code":"MTBCP","name":"Motu Basin Mixer","finish":"Chrome",
+ "code":"MTBCP","code_bbox":[x0,y0,x1,y1],
+ "name":"Motu Basin Mixer","finish":"Chrome",
  "price_ex_vat":173.58,"price_inc_vat":208.30,"currency":"GBP",
+ "price_text_raw":"MTBCP Chrome Ex.VAT £173.58 Inc.VAT £208.30",
+ "price_bbox":[x0,y0,x1,y1],
  "price_source":"same_page","confidence":"ok"}
 ```
-（name/finish nullable；finish 從價格行文字帶出，僅 Methven 有）
+（name/finish nullable；finish 從價格行文字帶出，僅 Methven 有；
+`code_bbox`/`price_text_raw`/`price_bbox` 為抽取 provenance——價格合約 e2e
+測試靠 `price_text_raw` 回溯比對 PDF 原文，price_source="none" 時三者為 null）
 
 ### 2. index：圖片 → 向量索引（研究定稿 2026-07-08）
 - **主模型：DINOv2 ViT-B/14（`facebook/dinov2-base`，transformers 載入）**
@@ -110,9 +124,9 @@ CMYK／被裁切／多切片疊合），改為：
   語料 <5k 張不用 FAISS/LanceDB
 
 ### 3. search：查詢圖 → Top-K 相似產品＋價格
-- CLI：`search.py QUERY.jpg [--top 10] [--catalogue methven,uk] [--exclude CATALOGUE]
+- CLI：`search.py QUERY.jpg [--top 10] [--catalogue methven,uk]
   [--exclude-self] [--html out.html]`
-  - `--catalogue`：只搜指定目錄（跨目錄驗證用）
+  - `--catalogue`：只搜指定目錄（逗號分隔白名單；跨目錄驗證用，不另設 --exclude）
   - `--exclude-self`：查詢圖本身在庫內時排除完全相同 image_id（自檢索 sanity 之外的測試用）
 - 輸出：terminal 表格（排名、目錄、型號、品名、價格或 `—`、相似度%）＋
   自包含 HTML 結果頁（查詢圖、匹配縮圖 base64 內嵌、同欄位）
@@ -125,9 +139,12 @@ CMYK／被裁切／多切片疊合），改為：
    UK 記錄 ≥150 筆且 100% price_source="none"；unmatched 比率 <30%
 2. **自檢索 sanity（自動）**：隨機抽 20 張庫內圖查自身 → Top-1 = 自己且
    score ≥0.99，全數通過
-3. **finish 變體（自動）**：取 5 組 Methven「同款不同 finish」組（code 共同前綴、
-   finish 不同，如 MTBCP/MTBBK/MTBBB），以其中一張查詢、`--exclude-self` →
-   Top-5 內含同組另一 finish ≥4/5 組通過
+3. **同族異圖檢索（自動，v3 修訂）**：多 finish 常共用同一張圖（同 image_id
+   多筆記錄），拿共用圖測「finish 變體」無意義。改測：從 products 選 5 組
+   「code 家族相同（共同前綴 ≥4 字元）且擁有 ≥2 個**不同 image_id**」的組
+   （例：Motu 系列 basin mixer 正常照 vs 尺寸圖、或 UK 目錄同系列不同 finish
+   各自的照片），以其中一張查詢、`--exclude-self` → Top-5 內含同族另一張圖
+   ≥3/5 組通過（跨角度/跨變體檢索本來就比自檢索難，門檻設 3/5）
 4. **跨目錄（半自動）**：固定 5 張 UK 產品圖查 `--catalogue methven` → 產出 HTML
    報告存 `eval/cross_catalogue.html`，主 session 人工判讀外型合理性並記錄結論
    （此項無硬性 pass/fail，是給 Calvin 的能力示範）
