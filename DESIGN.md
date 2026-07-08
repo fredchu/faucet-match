@@ -99,7 +99,18 @@
 ```
 （name/finish nullable；finish 從價格行文字帶出，僅 Methven 有；
 `code_bbox`/`price_text_raw`/`price_bbox` 為抽取 provenance——價格合約 e2e
-測試靠 `price_text_raw` 回溯比對 PDF 原文，price_source="none" 時三者為 null）
+測試靠 `price_text_raw` 回溯比對 PDF 原文。price_source="none" 時
+`price_text_raw`/`price_bbox` 為 null，但 **`code_bbox` 仍必填**——型號本來
+就是從 PDF 抽的，無價格不影響型號可回溯性）
+
+**記錄 vs 圖的識別合約（v4 修訂）**：
+- `record_id` 新增欄位 = `<image_id>#<code>#<finish|->`，全表唯一
+- **索引以「唯一 image」為列**（一個 image_id 一個向量，不論掛幾筆記錄）
+- 檢索回傳以 image 為單位排名；每個命中 image **展開列出其所有
+  (code, finish, price) 記錄**（terminal：同 image 記錄縮排並列；HTML：
+  一張縮圖一個卡片，卡片內列全部 code/finish/price 行）
+- Top-K 的 K 數的是 **image 數**，不是記錄數
+- `--exclude-self` 排除的是 image_id
 
 ### 2. index：圖片 → 向量索引（研究定稿 2026-07-08）
 - **主模型：DINOv2 ViT-B/14（`facebook/dinov2-base`，transformers 載入）**
