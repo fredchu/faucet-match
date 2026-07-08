@@ -61,3 +61,11 @@ Useful filters:
 ```
 
 `eval.py` covers DESIGN.md acceptance items 1, 2, 3, 5, and 6. Item 3 is reported as a warning-style soft calibration gate; items 1, 2, and 5 fail with a non-zero exit.
+
+## e2e 實測結果（2026-07-08，M1 Max CPU-only）
+
+- 語料：Methven 546 筆記錄（100% 同頁價格）＋ UK 233 筆（無價目錄，price=null 合約）＝ 603 張唯一圖
+- 索引：全庫 252.7s（2.39 img/s）；單次查詢端到端 0.42s
+- 驗收：六項全 PASS（同族異圖檢索 4/5；自檢索 20/20；價格回溯 10/10）
+- 跨目錄人工判讀：UK 查詢圖 → Methven Top-1 同構型產品（雙把手浴缸龍頭＋手持花灑 → 同款式；圓身面盆龍頭 → 幾乎同款），品質佳
+- 擾動穩健性：目錄圖模擬手機拍攝（旋轉 7°＋漸層背景＋模糊＋JPEG 55）→ 正確產品仍在 Top-2
