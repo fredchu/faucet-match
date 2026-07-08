@@ -150,10 +150,6 @@ def line_word_spans(line):
     return spans
 
 
-def rect_signature(r):
-    return tuple(round(v / 5) * 5 for v in (r.width, r.height, r.x0, r.y0))
-
-
 def unique_record_ids(rows):
     seen = defaultdict(int)
     taken = set()
@@ -256,9 +252,10 @@ def distance_score(img, cand, prefer):
 
 
 def collect_image_rects(doc, pages):
+    # 簽名式（bbox 尺寸+位置）重複過濾在固定版型目錄是反效果：每頁產品照都在同一格位，
+    # 會整批誤殺（e2e 實測 Methven 400→121 筆）。只留 xref 式：同 xref = 同一張圖重複，才是真裝飾。
     per_page = defaultdict(list)
     xref_pages = defaultdict(set)
-    sig_pages = defaultdict(set)
     for pno in pages:
         page = doc[pno - 1]
         seen = set()
@@ -274,12 +271,7 @@ def collect_image_rects(doc, pages):
                 seen.add(key)
                 per_page[pno].append((xref, r))
                 xref_pages[xref].add(pno)
-                sig_pages[rect_signature(r)].add(pno)
-    return (
-        per_page,
-        {xref for xref, ps in xref_pages.items() if len(ps) >= 4},
-        {sig for sig, ps in sig_pages.items() if len(ps) >= 4},
-    )
+    return per_page, {xref for xref, ps in xref_pages.items() if len(ps) >= 4}
 
 
 def image_is_plain(path):
@@ -340,7 +332,7 @@ def ingest(pdf_path, cfg_path, out_dir, pages_spec=None, price_table_path=None):
     price_table = load_price_table(price_table_path)
     doc = fitz.open(pdf_path)
     pages = list(parse_pages(pages_spec, len(doc)))
-    rects_by_page, repeated_xrefs, repeated_sigs = collect_image_rects(doc, pages)
+    rects_by_page, repeated_xrefs = collect_image_rects(doc, pages)
     images_dir = os.path.join(out_dir, "images", cfg["catalogue_id"])
     os.makedirs(images_dir, exist_ok=True)
 
@@ -349,10 +341,7 @@ def ingest(pdf_path, cfg_path, out_dir, pages_spec=None, price_table_path=None):
         page = doc[pno - 1]
         lines = build_lines(page)
         code_rows = page_code_rows(lines, cfg)
-        img_rects = merge_rects([
-            r for xref, r in rects_by_page[pno]
-            if xref not in repeated_xrefs and rect_signature(r) not in repeated_sigs
-        ])
+        img_rects = merge_rects([r for xref, r in rects_by_page[pno] if xref not in repeated_xrefs])
         seq = 0
         for rect in img_rects:
             seq += 1
