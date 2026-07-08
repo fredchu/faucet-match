@@ -4,3 +4,4 @@ db-test-uk/
 .codex-dispatch/
 __pycache__/
 eval_out/
+.DS_Store
