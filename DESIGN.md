@@ -15,22 +15,77 @@
 
 | 檔案 | 頁數 | 結構 |
 |------|------|------|
-| catalogue-UK.pdf | 43 | 圖＋型號同頁（T8012BNW 式代碼），**整本無價格**（價格表另檔）|
+| catalogue-UK.pdf | 43 | 圖＋型號同頁（T8012BNW 式代碼），**整本無價格**（價格表另檔，尚未取得）|
 | Methven_One_Book v13 | 115 | 圖＋型號＋價格同區塊（MTBCP 式代碼，Ex.VAT/Inc.VAT），p110+ 有 Code→價格索引 |
 
 已驗證（PyMuPDF probe）：
 - 兩本內嵌圖片可帶座標抽出（UK 375 張、Methven 1012 張）
 - 文字 word-level 座標可用，型號/價格與產品圖 y 帶重疊 → 空間鄰近關聯可行
 - 型號 regex 每目錄不同 → per-catalogue config
+- catalogue-UK 頁面 1207.56×824.882pt 橫式，單一 PDF 頁 = 左右兩個邏輯頁（spread，
+  頁面上印「5 | 6」兩個頁碼）；Methven 481.89×674.646pt 直式單頁
+
+## 價格資料合約（v2 修訂：解決 UK 無價 BLOCKER）
+
+- `price_ex_vat` / `price_inc_vat` / `currency` **一律 nullable**
+- `price_source` 欄位三值：
+  - `same_page`：價格與圖同頁抽得（Methven 主路徑）
+  - `external_table`：由外部價格表 CSV join（`--price-table code,price_ex_vat[,price_inc_vat,currency]`；
+    UK 目錄未來拿到價格檔時用，本輪實驗不提供也不阻塞）
+  - `none`：無價格（UK 目錄本輪全部落此；合法狀態非錯誤）
+- CLI/HTML 輸出：價格為 null 顯示 `—`
+- e2e 價格斷言**只針對 Methven** 產品；UK 產品斷言 price 為 null 且 price_source="none"
 
 ## Pipeline 設計（三段）
 
 ### 1. ingest：PDF → 產品資料庫
-- PyMuPDF 抽圖（帶 rect）＋抽 words（帶座標）
-- 過濾小圖（icon <60pt）、logo、色卡
-- 型號代碼 regex（per-catalogue config）→ 依空間鄰近綁定圖↔代碼
-- 價格：同區塊直接抓（Methven式）或另表 code→price join（UK式）
-- 產出 `db/products.jsonl` + `db/images/<catalogue>/<code>.png`
+
+**圖片取得策略（v2 修訂）**：不直接存 raw image stream（XObject 可能是 mask／
+CMYK／被裁切／多切片疊合），改為：
+1. `page.get_image_rects()` 收集所有 raster 圖 bbox
+2. **IoU/相鄰合併**：重疊或間距 <8pt 的 bbox 合併為一個視覺元素（IoU 閾值 0.15）
+3. 對合併後 bbox 做 **page-region 渲染**（`page.get_pixmap(clip=bbox, dpi=200)`）
+   → 所見即所得的 RGB PNG，天然解掉 CMYK/SMask/切片問題
+4. 每張存 provenance：`source_pdf, page, bbox, crop_method="region_render"`
+
+**雜訊過濾規則**：
+- 尺寸：渲染前 bbox 短邊 <40pt 或面積 <2500pt² → 略過（icon/色卡）
+- 重複性：同一 xref 或近似 bbox 尺寸+位置在 ≥4 頁出現 → 視為 logo/頁眉裝飾，略過
+- 純色/近純色（渲染後像素標準差極低）→ 略過（色塊/底圖）
+
+**Spread 處理（UK）**：頁寬 > 頁高 × 1.3 時視為 spread，以 x 中線切成左右兩個
+邏輯頁；型號關聯的搜尋範圍限制在同一邏輯頁內（避免跨頁誤配）。
+
+**圖↔型號關聯規則**：
+- per-catalogue config（`catalogues/<id>.json`）：`code_regex`、`code_must_have_digit`、
+  `price_patterns`、`search_radius_pt`、`prefer_direction`（below/right/any）
+- 對每張產品圖，在同邏輯頁、距離 bbox 邊界 `search_radius_pt`（預設 120pt）內找
+  所有 regex 命中的型號候選，取加權距離最近者（prefer_direction 方向加權 ×0.6）
+- **信心與拒絕**：無候選 → 記入 `db/unmatched.jsonl`（不進 products）；
+  兩個以上候選加權距離差 <15% → `confidence:"ambiguous"`，仍收錄但標記；
+  其餘 `confidence:"ok"`
+- 同一型號允許多張圖（不同 finish/角度）；價格頁/索引頁（regex 命中密度極高、
+  無合格圖）自然不產生圖記錄，另由價格抽取路徑處理
+
+**價格抽取（Methven `same_page` 路徑）**：在關聯到的型號 word 同行/鄰行抓
+`Ex.VAT £x Inc.VAT £y` pattern；一個產品卡多 finish 多行時，每行（code,price）
+獨立成記錄。
+
+**產出**：
+- `db/products.jsonl`：每行一筆 image record，schema 見下
+- `db/images/<catalogue_id>/<page>_<seq>.png`（檔名不含 code，避免一碼多圖互撞）
+- `db/unmatched.jsonl`：無型號關聯的圖（供人工檢視 ingest 品質）
+
+**products.jsonl schema**：
+```json
+{"image_id":"methven/p040_1","catalogue_id":"methven","source_pdf":"...",
+ "page":40,"logical_page":"single|left|right","bbox":[x0,y0,x1,y1],
+ "crop_method":"region_render","image_path":"db/images/methven/p040_1.png",
+ "code":"MTBCP","name":"Motu Basin Mixer","finish":"Chrome",
+ "price_ex_vat":173.58,"price_inc_vat":208.30,"currency":"GBP",
+ "price_source":"same_page","confidence":"ok"}
+```
+（name/finish nullable；finish 從價格行文字帶出，僅 Methven 有）
 
 ### 2. index：圖片 → 向量索引（研究定稿 2026-07-08）
 - **主模型：DINOv2 ViT-B/14（`facebook/dinov2-base`，transformers 載入）**
@@ -38,25 +93,49 @@
     Universal Image Retrieval ablation ViT-B ≈ ViT-L（52.4 mMP@5 打平）
   - DINOv3 更好但 HF gated（manual 審核＋自訂授權，實測 API 確認），
     DINOv2 ungated＋Apache-2.0 → 公司零門檻部署選 v2；embedder 做成可插拔
-  - 特徵：CLS token ＋ patch tokens mean 兩者 L2-normalize 後 concat
-    （FGVC13 結論：patch 空間特徵對細粒度幾何差異關鍵；zero-shot 無訓練的近似做法）
-- **輪廓比對只當輔助 re-rank 訊號**：aspect ratio 相似度（研究結論：純 2D 輪廓
-  在 3/4 視角 vs 側視圖下災難性失效；deep embedding 對視角穩健得多）
-- 白底目錄圖 **不需神經去背**（FGVC13 白底 gallery 無分割前處理仍高檢索率）；
-  輪廓抽取用簡單閾值即可
-- 索引：numpy cosine（語料 <5k 張），不用 FAISS/LanceDB
+    （`embedder.py` 單一介面 `embed(pil_image)->np.ndarray`）
+  - 特徵：CLS token ＋ patch tokens mean 兩者各自 L2-normalize 後 concat（1536 維），
+    concat 後再整體 L2-normalize（FGVC13 結論：patch 空間特徵對細粒度幾何差異關鍵）
+- **前處理（v2 修訂，index 與 query 完全一致，鎖死在 embedder.py）**：
+  1. RGB 轉換（去 alpha 時以白底合成）
+  2. **白底 pad 成正方形**（不 center-crop——細長水龍頭圖會被裁掉幾何資訊）
+  3. resize 至 518×518（14 的倍數，DINOv2 原生解析度），bicubic
+  4. ImageNet normalize（mean [0.485,0.456,0.406]、std [0.229,0.224,0.225]）
+  5. 不用 AutoImageProcessor 預設（其 center-crop 行為不符）；手寫這五步
+- **輪廓比對只當輔助 re-rank 訊號**：aspect ratio 相似度
+  `exp(-|ar_q - ar_g|)` 以 0.15 權重併入（純 2D 輪廓在 3/4 視角 vs 側視圖下
+  災難性失效；deep embedding 對視角穩健得多）
+- 白底目錄圖**不需神經去背**；aspect ratio 從白底閾值化前景 bbox 算
+- 索引：`db/index.npz`（float32 matrix + image_id list），numpy cosine，
+  語料 <5k 張不用 FAISS/LanceDB
 
 ### 3. search：查詢圖 → Top-K 相似產品＋價格
-- CLI：`search.py query.jpg --top 10` → terminal 表格 + 自包含 HTML 結果頁
-  （查詢圖、匹配圖縮圖、相似度%、目錄名、型號、價格）
+- CLI：`search.py QUERY.jpg [--top 10] [--catalogue methven,uk] [--exclude CATALOGUE]
+  [--exclude-self] [--html out.html]`
+  - `--catalogue`：只搜指定目錄（跨目錄驗證用）
+  - `--exclude-self`：查詢圖本身在庫內時排除完全相同 image_id（自檢索 sanity 之外的測試用）
+- 輸出：terminal 表格（排名、目錄、型號、品名、價格或 `—`、相似度%）＋
+  自包含 HTML 結果頁（查詢圖、匹配縮圖 base64 內嵌、同欄位）
 
-## 驗收（e2e）
+## 驗收（e2e，v2 修訂為可執行判準）
 
-- 自檢索 sanity：目錄內圖片查自身 → Top-1 必須是自己（相似度 ~1.0）
-- 留一驗證：Methven 某產品的「另一 finish 變體圖」當查詢 → Top-5 應含同款
-- 跨目錄：UK 目錄產品查 Methven → 找到外型最像的款＋價格（人工判讀合理性）
-- Calvin 的截圖情境重演：外部標準品圖 → 排名表含型號/價格/相似度
-- 全程無網路 API 呼叫（除首次下載模型權重）；CPU-only 計時（index + query）
+執行環境：M1 Max MBP，強制 CPU-only（`--device cpu`）；計時記錄於 report。
+
+1. **ingest 健檢**：Methven products 記錄 ≥300 筆且 ≥80% price_source="same_page"；
+   UK 記錄 ≥150 筆且 100% price_source="none"；unmatched 比率 <30%
+2. **自檢索 sanity（自動）**：隨機抽 20 張庫內圖查自身 → Top-1 = 自己且
+   score ≥0.99，全數通過
+3. **finish 變體（自動）**：取 5 組 Methven「同款不同 finish」組（code 共同前綴、
+   finish 不同，如 MTBCP/MTBBK/MTBBB），以其中一張查詢、`--exclude-self` →
+   Top-5 內含同組另一 finish ≥4/5 組通過
+4. **跨目錄（半自動）**：固定 5 張 UK 產品圖查 `--catalogue methven` → 產出 HTML
+   報告存 `eval/cross_catalogue.html`，主 session 人工判讀外型合理性並記錄結論
+   （此項無硬性 pass/fail，是給 Calvin 的能力示範）
+5. **價格合約（自動）**：Methven 抽樣 10 筆記錄價格與 PDF 原文一致（腳本比對
+   pdftotext 抓的 Ex.VAT 值）；UK 全部 price=null
+6. **效能（自動記錄，軟性門檻）**：index 全庫 CPU 吞吐 ≥0.5 img/s；單次查詢
+   端到端（含模型載入後）<3s
+7. 全程無網路 API 呼叫（除首次下載模型權重）
 
 ## 誠實預期（給 Calvin 的話術基礎，出自 FGVC13 實測）
 
@@ -64,3 +143,9 @@
 - 目錄圖→目錄圖（乾淨對乾淨）：顯著更高，本實驗實測
 - 已知失敗模式：同形不同 finish 可能過度聚類、鏡面反光干擾、線稿 vs 照片跨域
 - 純輪廓比對 demo（96.1% 那種）換個拍攝角度就崩，不是可靠方案
+
+## NON-GOALS（本輪不做）
+
+- 網頁 UI / 多用戶服務 / 向量資料庫 / 模型微調
+- UK 外部價格表實際 join（介面留好、無資料不測）
+- 掃描版目錄 OCR 路徑
